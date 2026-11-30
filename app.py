@@ -10,6 +10,8 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 import warnings
+from cpi_validation_helpers import validate_cpi_panel, interpolate_only_short_internal_gaps
+
 import itertools
 warnings.filterwarnings("ignore")
 
@@ -51,9 +53,15 @@ def to_wide(df):
         wide["Name"] = wide["Name"].astype(str).str.strip().str.title()
         wide["Date"] = pd.to_datetime(
             dict(year=wide["Year"], month=wide["Name"].map(MONTHS), day=1), errors="coerce")
-        wide = wide.dropna(subset=["Date","Sector"])
+        if wide["Date"].isna().any() or wide["Sector"].isna().any():
+            raise ValueError("Wide-format upload contains invalid Year/Month or missing Sector values.")
         states = [c for c in wide.columns if c not in ["Sector","Year","Name","Date","Base Year","Base_Year"]]
-        for c in states: wide[c] = pd.to_numeric(wide[c], errors="coerce")
+        for c in states:
+            raw_values=wide[c]
+            numeric=pd.to_numeric(raw_values,errors="coerce")
+            invalid=raw_values.notna() & numeric.isna()
+            if invalid.any(): raise ValueError(f"Column {c} contains non-numeric CPI values.")
+            wide[c]=numeric
         wide["Sector"] = wide["Sector"].astype(str).str.strip()
         return wide[["Date","Sector"]+states], states
     # Long format: Date, Sector, State/UT, CPI (or Year, Month, State/UT, Sector, CPI)
@@ -66,7 +74,13 @@ def to_wide(df):
         temp = df[[date_col,sector_col,state_col,value_col]].copy()
         temp.columns = ["Date","Sector","State/UT","CPI"]
         temp["Date"] = pd.to_datetime(temp["Date"], errors="coerce").dt.to_period("M").dt.to_timestamp()
-        temp["CPI"] = pd.to_numeric(temp["CPI"], errors="coerce")
+        if temp["Date"].isna().any() or temp[["Sector","State/UT"]].isna().any().any():
+            raise ValueError("Long-format upload contains invalid dates or missing Sector/State values.")
+        if temp.duplicated(["Date","Sector","State/UT"]).any():
+            raise ValueError("Long-format upload contains duplicate State/UT–Sector–Month observations.")
+        numeric=pd.to_numeric(temp["CPI"],errors="coerce")
+        if (temp["CPI"].notna() & numeric.isna()).any(): raise ValueError("Long-format CPI column contains non-numeric values.")
+        temp["CPI"] = numeric
         wide = temp.pivot_table(index=["Date","Sector"],columns="State/UT",values="CPI",aggfunc="last").reset_index()
         states = [c for c in wide.columns if c not in ["Date","Sector"]]
         return wide, states
@@ -74,12 +88,35 @@ def to_wide(df):
 
 def canonical_panel(wide):
     d = wide.copy()
-    d["Date"] = pd.to_datetime(d["Date"]).dt.to_period("M").dt.to_timestamp()
+
+    d["Date"] = pd.to_datetime(d["Date"], errors="coerce")
+
+    if d["Date"].isna().any():
+        raise ValueError("Dataset contains invalid dates.")
+
+    d["Date"] = d["Date"].dt.to_period("M").dt.to_timestamp()
+
     d["Sector"] = d["Sector"].astype(str).str.strip()
-    states = [c for c in d.columns if c not in ["Date","Sector"]]
-    for c in states: d[c] = pd.to_numeric(d[c], errors="coerce")
-    # Duplicate Sector-Date rows are consolidated with last non-null value per state.
-    d = d.sort_values("Date").groupby(["Sector","Date"], as_index=False).last()
+
+    if d["Sector"].isin(["", "nan", "None"]).any():
+        raise ValueError("Dataset contains missing Sector values.")
+
+    duplicate_mask = d.duplicated(["Date", "Sector"], keep=False)
+
+    if duplicate_mask.any():
+        duplicates = d.loc[duplicate_mask, ["Date", "Sector"]]
+        raise ValueError(
+            "Duplicate Sector-Month records found. "
+            f"Please resolve them before analysis. Found {len(duplicates)} duplicate rows."
+        )
+
+    states = [c for c in d.columns if c not in ["Date", "Sector"]]
+
+    for c in states:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+
+    d = d.sort_values(["Sector", "Date"]).reset_index(drop=True)
+
     return d, states
 
 @st.cache_data
@@ -89,8 +126,8 @@ def load_base():
     return canonical_panel(wide)[0]
 
 base = load_base()
-st.markdown('<div class="hero"><h1>India CPI Research Intelligence</h1><p>State-wise inflation analysis · Statistical and machine-learning forecasting · Prediction uncertainty</p></div>', unsafe_allow_html=True)
-st.caption("Monthly CPI analysis | 28 State/UTs | Rural, Urban and Rural+Urban sectors | January 2011–May 2023")
+st.markdown('<div class="hero"><h1>India CPI Research Intelligence</h1><p>State-wise CPI index analysis · Statistical and machine-learning forecasting · Forecast evaluation</p></div>', unsafe_allow_html=True)
+st.caption("Monthly CPI index analysis | 28 State/UTs | Rural, Urban and Rural+Urban sectors | Dataset dates shown below")
 
 # Session state for upload and merge audit
 if "combined_data" not in st.session_state:
@@ -109,9 +146,9 @@ with st.sidebar:
     st.caption("All analysis uses the active dataset selected in Data Quality.")
     st.subheader("Add / extend CPI data")
     uploaded = st.file_uploader("Upload additional CSV or Excel", type=["csv","xlsx","xls"])
-    base_year_confirm = st.selectbox("Uploaded data CPI base year", ["2012=100","2024=100","2010=100","Other / unknown"], index=0,
-        help="Only combine index levels with the existing series if they use the same base and compatible definitions.")
-    confirm_compatible = st.checkbox("I confirm the uploaded series is compatible with the existing 2012=100 series")
+    base_year_confirm = st.selectbox("Uploaded data CPI base year", ["2012=100","2024=100","2010=100","Other / unknown"], index=3,
+        help="The bundled CSV does not encode its base year in the data columns. Verify the official source before confirming compatibility.")
+    confirm_compatible = st.checkbox("I confirm the uploaded series is compatible with the existing CPI index series")
     merge_mode = st.selectbox("Merge rule for conflicting cells", ["Uploaded non-missing values take priority","Keep existing values"], index=0)
     if uploaded is not None and st.button("Validate and combine uploaded data", type="primary", use_container_width=True):
         try:
@@ -119,6 +156,19 @@ with st.sidebar:
                 raise ValueError("Base-year compatibility is not confirmed. Rebase/link the series officially before merging index levels.")
             extra_raw = pd.read_csv(uploaded) if uploaded.name.lower().endswith(".csv") else pd.read_excel(uploaded)
             extra_wide, extra_states = to_wide(extra_raw)
+            if extra_wide.duplicated(["Date","Sector"]).any():
+                raise ValueError("Uploaded file contains duplicate Sector–Month rows. Resolve duplicates before merging.")
+            if extra_wide["Date"].isna().any():
+                raise ValueError("Uploaded file contains invalid or unrecognised dates.")
+            if not set(extra_wide["Sector"].dropna().astype(str).str.strip()).issubset({"Rural","Urban","Rural+Urban"}):
+                raise ValueError("Sector values must be Rural, Urban or Rural+Urban.")
+            if not set(extra_states).issubset(set([c for c in st.session_state.combined_data.columns if c not in ["Date","Sector"]])):
+                raise ValueError("Uploaded file contains State/UT columns outside the retained 28-State/UT project scope.")
+            vals=extra_wide[extra_states].apply(pd.to_numeric,errors="coerce")
+            if not vals.notna().any().any():
+                raise ValueError("Uploaded file does not contain any numeric CPI observations.")
+            if (vals.notna() & (vals<=0)).any().any():
+                raise ValueError("CPI index values must be positive. Correct zero or negative values before merging.")
             extra, extra_states = canonical_panel(extra_wide)
             current = st.session_state.combined_data.copy()
             all_states = sorted(set([c for c in current.columns if c not in ["Date","Sector"]]) | set(extra_states))
@@ -169,7 +219,6 @@ with st.sidebar:
 
 long = data.melt(id_vars=["Date","Sector"],value_vars=states,var_name="State/UT",value_name="CPI")
 long = long.sort_values(["State/UT","Sector","Date"])
-long["Inflation_YoY"] = long.groupby(["State/UT","Sector"])["CPI"].transform(lambda s:(s/s.shift(12)-1)*100)
 missing_total = int(data[states].isna().sum().sum())
 expected_rows = len(sectors) * data["Date"].nunique()
 available_cpi = int(data[states].notna().sum().sum())
@@ -184,14 +233,11 @@ with tabs[0]:
     c3.metric("Missing CPI cells",f"{missing_total:,}",help="Individual blank State/UT × month × sector entries, not whole missing months.")
     c4.metric("CPI observations",f"{available_cpi:,}")
     sector_long = long[(long.Sector==sector)&long.Date.between(start,end)]
-    monthly = sector_long.groupby("Date",as_index=False).agg(mean_cpi=("CPI","mean"),mean_yoy=("Inflation_YoY","mean"),states_available=("CPI","count"))
+    monthly = sector_long.groupby("Date",as_index=False).agg(mean_cpi=("CPI","mean"),states_available=("CPI","count"))
     f=px.line(monthly,x="Date",y="mean_cpi",title=f"Unweighted mean state CPI index · {sector}")
     f.update_layout(height=360,yaxis_title="Mean CPI index",xaxis_title="")
     st.plotly_chart(f,use_container_width=True)
-    f=px.line(monthly,x="Date",y="mean_yoy",title=f"Unweighted mean state YoY inflation · {sector}")
-    f.update_layout(height=340,yaxis_title="Inflation (%)",xaxis_title="")
-    st.plotly_chart(f,use_container_width=True)
-    st.info("These are unweighted averages of available State/UT observations, not the official all-India CPI inflation rate.")
+    st.info("This is an unweighted average of available State/UT CPI index values, not the official all-India CPI index.")
 
 with tabs[2]:
     st.subheader(f"Explore data · {state} · {sector}")
@@ -203,24 +249,19 @@ with tabs[2]:
         a,b,c,d=st.columns(4)
         a.metric("Latest CPI",f"{latest.CPI:.2f}")
         a_date=latest.Date.strftime("%b %Y")
-        lastinfl=s.dropna(subset=["Inflation_YoY"])
-        b.metric("Latest YoY inflation",f"{lastinfl.iloc[-1].Inflation_YoY:.2f}%" if len(lastinfl) else "—")
-        c.metric("Available months",len(v))
-        d.metric("Missing cells",len(s)-len(v))
+        b.metric("Available months",len(v))
+        c.metric("Missing cells",len(s)-len(v))
+        d.metric("First observation",v.iloc[0].Date.strftime("%b %Y"))
         f=px.line(s,x="Date",y="CPI",markers=True,title="CPI index over time")
         f.update_layout(height=350,xaxis_title="",yaxis_title="CPI index")
         st.plotly_chart(f,use_container_width=True)
-        f=px.line(s,x="Date",y="Inflation_YoY",title="Year-on-year inflation")
-        f.add_hline(y=0,line_dash="dash")
-        f.update_layout(height=330,xaxis_title="",yaxis_title="Inflation (%)")
-        st.plotly_chart(f,use_container_width=True)
-        st.dataframe(s[["Date","CPI","Inflation_YoY"]],use_container_width=True,hide_index=True)
+        st.dataframe(s[["Date","CPI"]],use_container_width=True,hide_index=True)
 
 with tabs[3]:
     st.subheader("Cross-state and sector comparison")
     chosen=st.multiselect("States / UTs",states,default=states[:min(6,len(states))])
-    measure=st.radio("Measure",["CPI index","YoY inflation (%)"],horizontal=True)
-    col="CPI" if measure=="CPI index" else "Inflation_YoY"
+    measure="CPI index"
+    col="CPI"
     cp=long[(long.Sector==sector)&long["State/UT"].isin(chosen)&long.Date.between(start,end)]
     f=px.line(cp,x="Date",y=col,color="State/UT",title=f"{measure} · {sector}")
     f.update_layout(height=450,xaxis_title="",yaxis_title=measure)
@@ -235,71 +276,74 @@ with tabs[2]:
     st.subheader("Advanced exploratory data analysis")
     s=long[(long["State/UT"]==state)&(long.Sector==sector)].sort_values("Date").set_index("Date")["CPI"].asfreq("MS")
     st.markdown("#### Descriptive statistics")
-    st.dataframe(s.describe().to_frame("CPI index").round(3),use_container_width=True)
-    st.markdown("#### Monthly seasonality of YoY inflation")
-    yoy=(s/s.shift(12)-1)*100
-    season=pd.DataFrame({"Month":yoy.index.month,"YoY inflation":yoy.values}).dropna()
-    if not season.empty:
-        season["Month name"]=season["Month"].map(MONTH_NAMES)
-        order=list(MONTHS.keys())
-        f=px.box(season,x="Month name",y="YoY inflation",category_orders={"Month name":order},title="Distribution of YoY inflation by calendar month")
-        f.update_layout(height=380,xaxis_title="",yaxis_title="Inflation (%)")
+    desc=s.describe().to_frame("CPI index").round(3)
+    desc.loc["Variance"] = s.var()
+    desc.loc["Skewness"] = s.skew()
+    desc.loc["Kurtosis"] = s.kurtosis()
+    st.dataframe(desc,use_container_width=True)
+    st.markdown("#### CPI index distribution and monthly pattern")
+    c1,c2=st.columns(2)
+    with c1:
+        hist_df=s.dropna().rename("CPI").reset_index()
+        f=px.histogram(hist_df,x="CPI",nbins=20,title="Distribution of CPI index")
+        f.update_layout(height=340)
         st.plotly_chart(f,use_container_width=True)
+    with c2:
+        season=pd.DataFrame({"Month":s.index.month,"CPI index":s.values}).dropna()
+        season["Month name"]=season["Month"].map(MONTH_NAMES)
+        f=px.box(season,x="Month name",y="CPI index",category_orders={"Month name":list(MONTHS.keys())},title="CPI index by calendar month")
+        f.update_layout(height=340,xaxis_title="")
+        st.plotly_chart(f,use_container_width=True)
+    st.markdown("#### STL decomposition")
     try:
         from statsmodels.tsa.seasonal import STL
         clean=s.interpolate(method="time",limit=2,limit_area="inside")
         if clean.notna().sum()>=36 and clean.isna().sum()==0:
             stl=STL(clean,period=12,robust=True).fit()
-            comp=pd.DataFrame({"Observed":clean,"Trend":stl.trend,"Seasonal":stl.seasonal,"Remainder":stl.resid})
-            f=px.line(comp,title="STL decomposition (robust, 12-month seasonality)")
+            comp=pd.DataFrame({"Observed CPI":clean,"Trend":stl.trend,"Seasonal":stl.seasonal,"Remainder":stl.resid})
+            f=px.line(comp,title="STL decomposition of CPI index (12-month period)")
             f.update_layout(height=520)
             st.plotly_chart(f,use_container_width=True)
-            st.caption("STL is used as an exploratory decomposition. Interpolation is temporary and only supports this diagnostic; it does not modify the active dataset.")
-        else: st.info("STL decomposition requires at least 36 monthly observations and no unresolved gaps after the limited diagnostic-only interpolation.")
-    except Exception as e: st.info(f"STL decomposition unavailable for this series: {e}")
-
-    st.markdown("#### Stationarity and dependence diagnostics")
-    yoy_clean = yoy.dropna()
-    if len(yoy_clean) >= 36:
+            st.caption("STL is exploratory. Any interpolation is temporary for this diagnostic and does not modify the active dataset.")
+        else: st.info("STL requires at least 36 monthly observations and no unresolved gaps after limited diagnostic-only interpolation.")
+    except Exception as e: st.info(f"STL decomposition unavailable: {e}")
+    st.markdown("#### Stationarity and serial-dependence diagnostics")
+    if s.notna().sum()>=36 and s.isna().sum()==0:
         from statsmodels.tsa.stattools import adfuller, kpss
         from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
-        from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
-        from statsmodels.stats.stattools import jarque_bera
+        from statsmodels.stats.diagnostic import acorr_ljungbox
         import matplotlib.pyplot as plt
+        diff=s.diff().dropna()
+        rows=[]
+        for label,series in [("CPI level",s),("First difference",diff)]:
+            try:
+                adf=adfuller(series,autolag="AIC")
+                rows.append({"Series":label,"Test":"ADF","Statistic":adf[0],"p-value":adf[1],"Null":"Unit root / non-stationarity"})
+            except Exception as e: rows.append({"Series":label,"Test":"ADF","Statistic":np.nan,"p-value":np.nan,"Null":str(e)})
+            try:
+                kp=kpss(series,regression="c",nlags="auto")
+                rows.append({"Series":label,"Test":"KPSS","Statistic":kp[0],"p-value":kp[1],"Null":"Level stationarity"})
+            except Exception as e: rows.append({"Series":label,"Test":"KPSS","Statistic":np.nan,"p-value":np.nan,"Null":str(e)})
+        st.dataframe(pd.DataFrame(rows).round(4),use_container_width=True,hide_index=True)
+        st.caption("ADF and KPSS have opposite null hypotheses. CPI index levels may be non-stationary; differencing is shown as a diagnostic, not imposed automatically on every model.")
         c1,c2=st.columns(2)
         try:
-            adf=adfuller(yoy_clean,autolag="AIC")
-            c1.metric("ADF p-value",f"{adf[1]:.4f}")
-            c1.caption("H₀: unit root / non-stationarity. Small p-value is evidence against H₀.")
-        except Exception as e: c1.warning(f"ADF unavailable: {e}")
-        try:
-            kp=kpss(yoy_clean,regression="c",nlags="auto")
-            c2.metric("KPSS p-value",f"{kp[1]:.4f}")
-            c2.caption("H₀: level stationarity. Small p-value is evidence against H₀.")
-        except Exception as e: c2.warning(f"KPSS unavailable: {e}")
-        st.caption("Read ADF and KPSS jointly: their null hypotheses are opposite. Neither test alone proves stationarity.")
-        try:
-            lagmax=min(24,max(5,len(yoy_clean)//4))
-            fig,ax=plt.subplots(figsize=(10,3.2)); plot_acf(yoy_clean,lags=lagmax,ax=ax); st.pyplot(fig); plt.close(fig)
-            fig,ax=plt.subplots(figsize=(10,3.2)); plot_pacf(yoy_clean,lags=min(lagmax,len(yoy_clean)//2-1),method="ywm",ax=ax); st.pyplot(fig); plt.close(fig)
+            lagmax=min(24,max(5,len(s)//4))
+            fig,ax=plt.subplots(figsize=(9,3)); plot_acf(s,lags=lagmax,ax=ax); ax.set_title("ACF — CPI level"); c1.pyplot(fig); plt.close(fig)
+            fig,ax=plt.subplots(figsize=(9,3)); plot_pacf(s,lags=min(lagmax,len(s)//2-1),method="ywm",ax=ax); ax.set_title("PACF — CPI level"); c2.pyplot(fig); plt.close(fig)
         except Exception as e: st.info(f"ACF/PACF unavailable: {e}")
+        st.markdown("#### Rolling trend and volatility")
+        roll_mean=s.rolling(12).mean(); roll_sd=s.rolling(12).std()
+        fig=go.Figure(); fig.add_trace(go.Scatter(x=s.index,y=s.values,name="CPI index")); fig.add_trace(go.Scatter(x=roll_mean.index,y=roll_mean,name="12-month rolling mean")); fig.add_trace(go.Scatter(x=roll_sd.index,y=roll_sd,name="12-month rolling SD",yaxis="y2"))
+        fig.update_layout(title="CPI level: rolling 12-month location and volatility",height=400,yaxis_title="CPI index",yaxis2=dict(title="Rolling SD",overlaying="y",side="right"))
+        st.plotly_chart(fig,use_container_width=True)
         try:
-            lb=acorr_ljungbox(yoy_clean,lags=[6,12,18,24],return_df=True)
-            st.markdown("**Ljung–Box test** (H₀: no autocorrelation up to the tested lag)")
+            lb=acorr_ljungbox(s,lags=[6,12,18,24],return_df=True)
+            st.markdown("**Ljung–Box test on CPI levels** (H₀: no autocorrelation up to the tested lag)")
             st.dataframe(lb.round(4),use_container_width=True)
         except Exception as e: st.info(f"Ljung–Box unavailable: {e}")
-        st.caption("The Ljung–Box test here describes dependence in the inflation series. Model residual diagnostics are reported separately in Model Evaluation.")
     else:
-        st.info("At least 36 observed YoY values are recommended for the advanced time-series diagnostics.")
-
-    st.markdown("#### Rolling trend and volatility")
-    if len(yoy_clean)>=36:
-        roll_mean=yoy_clean.rolling(12).mean(); roll_sd=yoy_clean.rolling(12).std()
-        fig=go.Figure(); fig.add_trace(go.Scatter(x=yoy_clean.index,y=yoy_clean.values,name="YoY inflation"))
-        fig.add_trace(go.Scatter(x=roll_mean.index,y=roll_mean,name="12-month rolling mean"))
-        fig.add_trace(go.Scatter(x=roll_sd.index,y=roll_sd,name="12-month rolling SD",yaxis="y2"))
-        fig.update_layout(title="Rolling location and volatility",height=400,yaxis_title="Inflation (%)",yaxis2=dict(title="Rolling SD",overlaying="y",side="right"))
-        st.plotly_chart(fig,use_container_width=True)
+        st.info("At least 36 complete monthly CPI observations are recommended for these diagnostics. Resolve missing months before interpreting stationarity tests.")
 
 def longest_contiguous(series):
     s=series.asfreq("MS")
@@ -341,7 +385,7 @@ def one_step(train,model):
         return float(fit.forecast(1).iloc[0])
     if model=="SARIMA":
         if len(train)<36: raise ValueError("Needs 36+ months.")
-        fit=SARIMAX(train,order=(1,0,1),seasonal_order=(1,0,0,12),enforce_stationarity=False,enforce_invertibility=False).fit(disp=False)
+        fit=SARIMAX(train,order=(1,1,1),seasonal_order=(1,1,0,12),enforce_stationarity=False,enforce_invertibility=False).fit(disp=False)
         return float(fit.forecast(1).iloc[0])
     features=make_features(train)
     if len(features)<20: raise ValueError("Not enough lagged rows for ML model.")
@@ -420,7 +464,7 @@ def multi_step_forecast(train, model, horizon):
         return np.asarray(fit.forecast(horizon),dtype=float)
     if model=="SARIMA":
         if len(train)<36: raise ValueError("Needs 36+ months.")
-        fit=SARIMAX(train,order=(1,0,1),seasonal_order=(1,0,0,12),enforce_stationarity=False,enforce_invertibility=False).fit(disp=False)
+        fit=SARIMAX(train,order=(1,1,1),seasonal_order=(1,1,0,12),enforce_stationarity=False,enforce_invertibility=False).fit(disp=False)
         return np.asarray(fit.forecast(horizon),dtype=float)
     features=make_features(train)
     if len(features)<20: raise ValueError("Not enough lagged rows for ML model.")
@@ -447,6 +491,14 @@ def multi_step_forecast(train, model, horizon):
         hist.loc[hist.index[-1]+pd.offsets.MonthBegin(1)]=pred
     return np.asarray(preds,dtype=float)
 
+def mase_scale(series, seasonal_period=12):
+    """Seasonal MASE scale for monthly CPI: mean absolute seasonal-naive error in training data."""
+    values=pd.Series(series,dtype=float).dropna().to_numpy(dtype=float)
+    if len(values)<=seasonal_period:
+        return np.nan
+    scale=float(np.mean(np.abs(values[seasonal_period:]-values[:-seasonal_period])))
+    return scale if scale>0 and np.isfinite(scale) else np.nan
+
 def multi_horizon_backtest(y, models, horizon=12, origins=4, min_train=60):
     """Expanding-window recursive h-step evaluation. Each origin is scored at horizons 1..H."""
     y=y.asfreq("MS")
@@ -471,41 +523,31 @@ def multi_horizon_backtest(y, models, horizon=12, origins=4, min_train=60):
     return pd.DataFrame(rows),pd.DataFrame(failures)
 
 with tabs[4]:
-    st.subheader("Forecast target")
-    forecast_target = st.selectbox(
-        "Choose the series to calculate and forecast",
-        ["CPI Index", "YoY Inflation (%)"],
-        index=1,
-        key="forecast_target_series",
-        help="CPI Index forecasts the index level. YoY Inflation forecasts the percentage change from the same month one year earlier."
-    )
+    st.subheader("CPI index forecasting")
+    forecast_target = "CPI Index"
     y=(long[(long["State/UT"]==state)&(long.Sector==sector)].sort_values("Date").set_index("Date")["CPI"].asfreq("MS"))
-    yoy=(y/y.shift(12)-1)*100
-    forecast_series = y if forecast_target == "CPI Index" else yoy
-    series_unit = "CPI index points" if forecast_target == "CPI Index" else "percentage points"
-    series_axis = "CPI index" if forecast_target == "CPI Index" else "YoY inflation (%)"
-    st.caption(f"Selected forecast target: **{forecast_target}**. All validation, model comparison and forecast workflows below use this series.")
-    if forecast_target == "YoY Inflation (%)":
-        st.info("YoY inflation is calculated as 100 × (CPI[t] / CPI[t−12] − 1). The first 12 months have no YoY value because a 12-month comparison is unavailable.")
-    else:
-        st.info("CPI forecasting predicts the future index level directly; it does not forecast the inflation rate.")
+    forecast_series = y
+    series_unit = "CPI index points"
+    series_axis = "CPI index"
+    st.caption("The forecasting target is the CPI index level only. CPI index percentages are not used as the forecasting target in this CPI application.")
+    st.info("CPI forecasting predicts the future index level directly. It does not forecast the percentage inflation rate.")
     st.caption("Automatically evaluates candidate models on the selected State/UT and sector using recursive multi-step rolling-origin validation, selects the lowest-RMSE method on common forecast paths, and generates the future forecast.")
     st.caption("Research evaluation note: the bundled independent fixed-origin holdout covers June 2022–May 2023, trained only through May 2022. It is a separate benchmark result; changing uploaded data or model settings does not automatically rerun that archived experiment.")
-    st.write("The app now restores all 12 candidate methods from the earlier research versions so they can be compared against the focused seven-model set under the same rolling-origin evaluation design.")
+    st.write("The 12 candidate methods are evaluated on the same CPI series, training windows, forecast origins and multi-step horizons.")
     st.info("Comparison groups: Naive and Seasonal Naive are benchmarks; Moving Average and Drift are simple statistical baselines; Holt Linear, Theta, ETS and SARIMA are statistical forecasting methods; Random Forest and Extra Trees are tree ensembles; Gradient Boosting and XGBoost are boosting methods. Restoring a model does not imply it is better. Retain models only when common-origin out-of-sample results support them.")
     st.info("For a fair experiment, keep the same State/UT, sector, forecast horizon, rolling-origin window and minimum training history when comparing methods. The leaderboard re-scores successful individual models on identical common forecast dates. Models that fail or have insufficient origins are reported rather than silently ranked.")
     st.info("For a fair ranking, compare the Forecast origins column. Models may have different successful origins; ensemble calculations use common dates. Prefer common-origin comparisons when reporting final research results.")
     st.markdown("#### Multi-step repeated-origin validation")
     st.caption("This experiment re-fits each selected model at each expanding-window origin, then recursively forecasts 1 to H months ahead. It evaluates the actual multi-step task, rather than selecting a 12-month forecast model only by one-step RMSE.")
     mh1,mh2,mh3=st.columns(3)
-    mh_horizon=mh1.selectbox("Validation horizon",[3,6,12],index=2,key="mh_horizon")
+    mh_horizon=mh1.selectbox("Validation horizon (months ahead)",[1,3,6,12],index=3,key="mh_horizon")
     mh_origins=mh2.selectbox("Number of rolling origins",list(range(3,13)),index=5,key="mh_origins",help="More origins provide a more stable evaluation when enough consecutive observations are available.")
     mh_train=mh3.selectbox("Minimum training months",[48,60,72],index=1,key="mh_min_train")
     mh_models=st.multiselect("Models for multi-step test",MODEL_NAMES,default=["Naive","Drift","Holt Linear","Theta","ETS (Holt-Winters)","SARIMA","Random Forest","Extra Trees"],key="mh_models")
     if st.button("Run repeated-origin multi-step validation",key="run_mh_backtest",type="primary",use_container_width=True):
         if not mh_models: st.warning("Select at least one model.")
         else:
-            with st.spinner("Running recursive multi-step validation; statistical and tree models are refitted at each forecast step..."):
+            with st.spinner("Running recursive multi-step validation; each model is fitted once per forecast origin and recursive predictions are used for later steps..."):
                 mh_results,mh_fail=multi_horizon_backtest(forecast_series,mh_models,mh_horizon,mh_origins,mh_train)
             if mh_results.empty:
                 st.error("No valid multi-step forecast runs. Reduce minimum training months or horizon.")
@@ -517,7 +559,7 @@ with tabs[4]:
                 st.session_state["multi_step_validation_snapshot"] = {"state":state,"sector":sector,"series":forecast_target,"horizon":mh_horizon,"origins":mh_origins,"min_train":mh_train,"models":list(mh_models),"predictions":mh_results.copy(),"metrics":agg.copy(),"overall":overall.copy(),"failures":mh_fail.copy()}
 
     saved_mh=st.session_state.get("multi_step_validation_snapshot")
-    if saved_mh and saved_mh.get("state")==state and saved_mh.get("sector")==sector and saved_mh.get("series", "YoY Inflation (%)")==forecast_target:
+    if saved_mh and saved_mh.get("state")==state and saved_mh.get("sector")==sector and saved_mh.get("series", "CPI Index")==forecast_target:
         mh_results_saved=saved_mh["predictions"]; agg_saved=saved_mh["metrics"]; overall_saved=saved_mh["overall"]; mh_fail_saved=saved_mh["failures"]
         st.caption(f"Saved multi-step validation · {saved_mh['horizon']} months · {saved_mh['origins']} origins · {len(saved_mh['models'])} models")
         st.markdown(f"**Error by forecast horizon** ({series_unit}; N counts origin-target predictions)")
@@ -536,7 +578,7 @@ with tabs[4]:
         st.info("Origins are overlapping expanding-window forecasts. Prediction rows are not independent; report the number of origins separately and avoid treating every horizon row as an independent sample.")
     st.divider()
     st.subheader("Automatic Evaluate and Forecast")
-    horizon=st.slider("Forecast horizon used for evaluation and final forecast (months)",3,24,12)
+    horizon=st.slider("Forecast horizon used for evaluation and final forecast (months)",1,24,12)
     origins=st.slider("Rolling forecast origins (each origin predicts the full horizon)",3,12,8)
     min_train=st.select_slider("Minimum training history (months)",[48,60,72],value=72)
     models=st.multiselect("Candidate methods",MODEL_NAMES,default=MODEL_NAMES,
@@ -579,13 +621,13 @@ with tabs[4]:
                         actual=model_frames[first_model]["Actual"]
                         score_rows=[]
                         aligned={m:frame["Predicted"] for m,frame in model_frames.items()}
-                        scale_train=forecast_series.loc[forecast_series.index<common_origins[0]].dropna()
-                        scale_common=float(np.mean(np.abs(np.diff(scale_train.values)))) if len(scale_train)>1 else np.nan
+                        scale_train=longest_contiguous(forecast_series.loc[forecast_series.index<common_origins[0]])
+                        scale_common=mase_scale(scale_train,12)
                         for model_name,pred in aligned.items():
                             err=pred-actual; mae=float(np.mean(np.abs(err)))
                             score_rows.append({"Model":model_name,"Type":"Individual","Origins":len(common_origins),"Forecast errors":len(common_index),
                                 "MAE":mae,"RMSE":float(np.sqrt(np.mean(np.square(err)))),
-                                "MASE":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
+                                "MASE (12-month scale)":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
 
                         ensemble_components={}
                         if include_ensembles and len(aligned)>=2:
@@ -594,13 +636,13 @@ with tabs[4]:
                                 ensemble_components[name]=[a,b]; err=pred-actual; mae=float(np.mean(np.abs(err)))
                                 score_rows.append({"Model":name,"Type":"Pairwise ensemble","Origins":len(common_origins),"Forecast errors":len(common_index),
                                     "MAE":mae,"RMSE":float(np.sqrt(np.mean(np.square(err)))),
-                                    "MASE":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
+                                    "MASE (12-month scale)":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
                             names=list(aligned); name="Ensemble: equal-weight all models"
                             pred=pd.concat([aligned[m] for m in names],axis=1).mean(axis=1)
                             ensemble_components[name]=names; err=pred-actual; mae=float(np.mean(np.abs(err)))
                             score_rows.append({"Model":name,"Type":"Multi-model ensemble","Origins":len(common_origins),"Forecast errors":len(common_index),
                                 "MAE":mae,"RMSE":float(np.sqrt(np.mean(np.square(err)))),
-                                "MASE":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
+                                "MASE (12-month scale)":mae/scale_common if scale_common and np.isfinite(scale_common) else np.nan,"Bias":float(err.mean())})
 
                         score=pd.DataFrame(score_rows).sort_values("RMSE").reset_index(drop=True)
                         winner=str(score.iloc[0].Model)
@@ -614,17 +656,11 @@ with tabs[4]:
                         train=longest_contiguous(forecast_series); fc=None
                         if len(train)>=min_train:
                             if winner_components is None:
-                                hist=train.copy(); preds=[]
-                                for _ in range(horizon):
-                                    value=float(one_step(hist,winner)); preds.append(value)
-                                    hist.loc[hist.index[-1]+pd.offsets.MonthBegin(1)]=value
+                                preds=multi_step_forecast(train,winner,horizon).tolist()
                             else:
                                 component_paths=[]
                                 for member in winner_components:
-                                    hist=train.copy(); path=[]
-                                    for _ in range(horizon):
-                                        value=float(one_step(hist,member)); path.append(value)
-                                        hist.loc[hist.index[-1]+pd.offsets.MonthBegin(1)]=value
+                                    path=multi_step_forecast(train,member,horizon).tolist()
                                     component_paths.append(path)
                                 preds=np.mean(np.asarray(component_paths,dtype=float),axis=0).tolist()
                             dates_fc=pd.date_range(train.index[-1]+pd.offsets.MonthBegin(1),periods=horizon,freq="MS")
@@ -650,15 +686,15 @@ with tabs[4]:
 
     # Persist automatic evaluation output across Streamlit reruns (e.g. when another workflow is run).
     saved_auto = st.session_state.get("automatic_evaluation_snapshot")
-    if saved_auto and saved_auto.get("state")==state and saved_auto.get("sector")==sector and saved_auto.get("series", "YoY Inflation (%)")==forecast_target:
+    if saved_auto and saved_auto.get("state")==state and saved_auto.get("sector")==sector and saved_auto.get("series", "CPI Index")==forecast_target:
         score_saved=saved_auto["score"]
         backtests_saved=saved_auto["backtests"]
         winner_saved=saved_auto["winner"]
         st.caption(f"Saved automatic result · {saved_auto.get('validation_method','multi-step validation')} · {saved_auto.get('horizon')} months · {saved_auto.get('origins')} origins")
         st.markdown("#### Individual models and combinations")
-        st.dataframe(score_saved.style.format({"MAE":"{:.3f}","RMSE":"{:.3f}","MASE":"{:.3f}","Bias":"{:.3f}"}),use_container_width=True,hide_index=True)
+        st.dataframe(score_saved.style.format({"MAE":"{:.3f}","RMSE":"{:.3f}","MASE (12-month scale)":"{:.3f}","Bias":"{:.3f}"}),use_container_width=True,hide_index=True)
         st.success(f"Selected: {winner_saved} · lowest {saved_auto.get('horizon')}-month multi-step RMSE {score_saved.iloc[0]['RMSE']:.3f} {series_unit}.")
-        st.markdown("**How to interpret:** Lower MAE and RMSE mean smaller errors. MASE below 1 means the model beats the training-period naive scale. Positive bias means forecasts were too high on average; negative bias means they were too low. All candidates were compared on the same complete forecast origins and horizons.")
+        st.markdown("**How to interpret:** Lower MAE and RMSE mean smaller errors. MASE below 1 means the model beats the training-period 12-month seasonal-naive scale. Positive bias means forecasts were too high on average; negative bias means they were too low. All candidates were compared on the same complete forecast origins and horizons.")
         winner_components=saved_auto.get("winner_components")
         if backtests_saved:
             first_saved=next(iter(backtests_saved.values()))
@@ -692,7 +728,7 @@ with tabs[4]:
 
     st.divider()
     st.subheader("Manual evaluation and forecasting")
-    st.caption("Choose one method yourself. This runs its rolling-origin evaluation and then generates a recursive forecast using that same method. It does not change the automatic model selection above.")
+    st.caption("Choose one method yourself. This reports one-step rolling-origin evaluation for that model, then generates a recursive forecast at the selected horizon using the same method. It does not change the automatic model selection above.")
     manual_model=st.selectbox("Select a model to evaluate and forecast",MODEL_NAMES,key="manual_forecast_model")
     if st.button("Evaluate selected model and forecast",key="manual_eval_forecast",use_container_width=True):
         try:
@@ -701,7 +737,7 @@ with tabs[4]:
             manual_rmse=float(np.sqrt(mean_squared_error(manual_bt["Actual"],manual_bt["Predicted"])))
             manual_bias=float((manual_bt["Predicted"]-manual_bt["Actual"]).mean())
             manual_scale_train=longest_contiguous(forecast_series.loc[forecast_series.index < manual_bt.index.min()])
-            manual_scale=float(np.mean(np.abs(np.diff(manual_scale_train.to_numpy(dtype=float))))) if len(manual_scale_train)>1 else np.nan
+            manual_scale=mase_scale(manual_scale_train,12)
             manual_mase=manual_mae/manual_scale if manual_scale and np.isfinite(manual_scale) else np.nan
             manual_history=longest_contiguous(forecast_series)
             manual_fc=None
@@ -709,10 +745,7 @@ with tabs[4]:
             if len(manual_history)<min_train:
                 manual_error=f"Need at least {min_train} consecutive observations. Available: {len(manual_history)}."
             else:
-                hist=manual_history.copy(); manual_preds=[]
-                for _ in range(horizon):
-                    value=float(one_step(hist,manual_model)); manual_preds.append(value)
-                    hist.loc[hist.index[-1]+pd.offsets.MonthBegin(1)]=value
+                manual_preds=multi_step_forecast(manual_history,manual_model,horizon).tolist()
                 manual_dates=pd.date_range(manual_history.index[-1]+pd.offsets.MonthBegin(1),periods=horizon,freq="MS")
                 manual_abs_err=np.abs(manual_bt["Actual"]-manual_bt["Predicted"])
                 manual_q90=float(np.quantile(manual_abs_err,0.90))
@@ -725,14 +758,14 @@ with tabs[4]:
             st.error(f"Manual evaluation/forecast failed for {manual_model}: {e}")
 
     saved_manual=st.session_state.get("manual_evaluation_snapshot")
-    if saved_manual and saved_manual.get("state")==state and saved_manual.get("sector")==sector and saved_manual.get("series", "YoY Inflation (%)")==forecast_target:
+    if saved_manual and saved_manual.get("state")==state and saved_manual.get("sector")==sector and saved_manual.get("series", "CPI Index")==forecast_target:
         manual_bt_saved=saved_manual["backtest"]; manual_fc_saved=saved_manual.get("forecast")
         st.caption(f"Saved manual result · {saved_manual['model']} · {saved_manual['origins']} rolling origins")
         st.success(f"Manual result: {saved_manual['model']} · {saved_manual['origins']} rolling origins · RMSE {saved_manual['rmse']:.3f} {series_unit}.")
         m1,m2,m3,m4=st.columns(4)
-        m1.metric(f"MAE ({series_unit})",f"{saved_manual['mae']:.3f}"); m2.metric(f"RMSE ({series_unit})",f"{saved_manual['rmse']:.3f}"); m3.metric(f"MASE",f"{saved_manual.get('mase',np.nan):.3f}" if np.isfinite(saved_manual.get("mase",np.nan)) else "—"); m4.metric(f"Bias ({series_unit})",f"{saved_manual['bias']:.3f}")
+        m1.metric(f"MAE ({series_unit})",f"{saved_manual['mae']:.3f}"); m2.metric(f"RMSE ({series_unit})",f"{saved_manual['rmse']:.3f}"); m3.metric(f"MASE (12-month scale)",f"{saved_manual.get('mase',np.nan):.3f}" if np.isfinite(saved_manual.get("mase",np.nan)) else "—"); m4.metric(f"Bias ({series_unit})",f"{saved_manual['bias']:.3f}")
         backfig=go.Figure(); backfig.add_trace(go.Scatter(x=manual_bt_saved.index,y=manual_bt_saved["Actual"],name="Actual")); backfig.add_trace(go.Scatter(x=manual_bt_saved.index,y=manual_bt_saved["Predicted"],name="One-step predictions"))
-        backfig.update_layout(height=360,title=f"{saved_manual['model']} · rolling-origin evaluation",yaxis_title=series_axis)
+        backfig.update_layout(height=360,title=f"{saved_manual['model']} · one-step rolling-origin evaluation",yaxis_title=series_axis)
         st.plotly_chart(backfig,use_container_width=True)
         st.markdown("#### Residual diagnostics for the selected model")
         residuals=(manual_bt_saved["Actual"]-manual_bt_saved["Predicted"]).dropna()
@@ -770,6 +803,25 @@ with tabs[1]:
     st.markdown("#### Active dataset manager")
     st.write(f"**Currently active:** {st.session_state.active_dataset_label}")
     st.caption("All analytical tabs, including EDA, state comparisons, forecasting and live evaluation, read from this active dataset. The original bundled CSV is never overwritten.")
+    st.markdown("#### CPI dataset validation")
+
+    validation_issues, validation_summary = validate_cpi_panel(data)
+
+    v1, v2, v3 = st.columns(3)
+    v1.metric("State/UT columns", validation_summary["state_count"])
+    v2.metric("Sector categories", len(validation_summary["observed_sectors"]))
+    v3.metric("Dataset records", f'{validation_summary["rows"]:,}')
+
+    st.dataframe(
+        validation_issues,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    if validation_summary["all_checks_pass"]:
+        st.success("All configured CPI validation checks passed.")
+    else:
+        st.warning("Some CPI validation checks need attention. Review the status and details above.")
     if st.button("Switch back to current combined / original dataset", key="reset_active_dataset", use_container_width=False):
         st.session_state.active_data = None
         st.session_state.active_dataset_label = "Original dataset" if not st.session_state.upload_name else "Combined dataset"
@@ -802,7 +854,7 @@ with tabs[1]:
     export["Name"]=export.Date.dt.month.map(MONTH_NAMES)
     export=export[["Sector","Year","Name"]+states]
     st.download_button("Download combined wide dataset (CSV)",export.to_csv(index=False).encode(),"India_CPI_Combined_Dataset.csv","text/csv")
-    st.download_button("Download long dataset with YoY inflation (CSV)",long.to_csv(index=False).encode(),"India_CPI_Long_YoY.csv","text/csv")
+    st.download_button("Download long-format CPI dataset (CSV)",long.to_csv(index=False).encode(),"India_CPI_Long_Format.csv","text/csv")
     st.markdown("#### Optional short-gap imputation for analysis")
     st.caption("The source/combined dataset above remains unchanged. This creates a separate analytical copy and records which cells were imputed. Only short internal gaps are interpolated; leading/trailing gaps are never extrapolated.")
     impute_method=st.selectbox("Imputation method",["No imputation (recommended source view)","Time interpolation for internal gaps up to 2 months","Time interpolation for internal gaps up to 3 months"])
@@ -814,7 +866,7 @@ with tabs[1]:
             sec_idx=filled.index[filled.Sector==sec]
             for state_col in states:
                 original=filled.loc[sec_idx].set_index("Date")[state_col].sort_index().asfreq("MS")
-                interp=original.interpolate(method="time",limit=max_gap,limit_area="inside")
+                interp, gap_audit = interpolate_only_short_internal_gaps(original, max_gap=max_gap)
                 changed=original.isna() & interp.notna()
                 for dt in original.index[changed]:
                     audit.append({"Date":dt,"Sector":sec,"State/UT":state_col,"Original CPI":np.nan,"Imputed CPI":float(interp.loc[dt]),"Method":f"Time interpolation, max {max_gap} consecutive months"})
@@ -835,7 +887,7 @@ with tabs[1]:
         else:
             st.info("No eligible internal gaps were filled by the selected method; active dataset unchanged.")
     st.markdown("#### Existing imputation provenance")
-    st.caption("The supplied cleaned dataset contains some values imputed during earlier data preparation. Use the audit file to identify these observations; original source values are not overwritten by this website.")
+    st.caption("The retained-state imputation audit documents earlier data-preparation changes. Its Original_Value fields are blank, so the original values cannot be reconstructed from that audit alone.")
     audit_file = Path(__file__).parent / "CPI_Imputation_Audit_28_States.csv"
     if audit_file.exists():
         st.download_button("Download retained-state imputation audit", audit_file.read_bytes(),
@@ -847,7 +899,7 @@ with tabs[1]:
     - Uploaded non-missing values or existing non-missing values are selected according to the user's merge rule.
     - Conflicting cells are recorded in a downloadable log.
     - Missing CPI values remain missing; the app does not convert them to zero or automatically impute them.
-    - YoY inflation is calculated as `100 × (CPI[t] / CPI[t-12] − 1)` with the monthly calendar preserved.
+    - CPI index values are the sole analytical and forecasting target; derived CPI index is not mixed into CPI-index outputs.
     - National overview averages are unweighted State/UT averages, not official all-India CPI.
     """)
 
@@ -855,13 +907,13 @@ with tabs[1]:
 with tabs[5]:
     st.subheader("Model Evaluation Guidance")
     st.markdown("""
-    This section explains how to interpret the forecasting evaluation outputs. It does not display archived research results or static model rankings.
+    This section explains how to interpret the CPI-index forecasting evaluation outputs. It does not display archived YoY results or static model rankings.
 
     #### Evaluation metrics
 
-    - **MAE (Mean Absolute Error):** average absolute difference between forecast and actual values, measured in the selected target’s units. Lower is better.
-    - **RMSE (Root Mean Squared Error):** square root of the average squared error in the selected target’s units. It penalises large forecast misses more heavily. Lower is better.
-    - **MASE (Mean Absolute Scaled Error):** scales the model's MAE against a naïve benchmark. Values below 1 indicate lower error than the reference naïve scale, provided the same scaling definition is used.
+    - **MAE (Mean Absolute Error):** average absolute difference between forecast and actual values, measured in the CPI index points. Lower is better.
+    - **RMSE (Root Mean Squared Error):** square root of the average squared error in the CPI index points. It penalises large forecast misses more heavily. Lower is better.
+    - **MASE (Mean Absolute Scaled Error):** scales MAE by the training-period 12-month seasonal-naïve error. Values below 1 indicate lower MAE than that seasonal-naïve scale.
     - **Bias:** average forecast minus actual value. Positive bias indicates over-forecasting; negative bias indicates under-forecasting.
 
     #### Validation methods
@@ -887,7 +939,7 @@ with tabs[5]:
 
     #### Important interpretation notes
 
-    - Forecast errors are measured in the units of the selected target: CPI index points for CPI forecasts or percentage points for YoY forecasts.
+    - Forecast errors are measured in CPI index points.
     - A lower RMSE does not guarantee lower MAE or lower bias.
     - Results from one fixed holdout period should not be described as repeated-origin validation.
     - The dataset currently ends in May 2023; forecasts beyond this date cannot be verified against actual values using this dataset alone.
@@ -897,170 +949,75 @@ st.caption("India CPI Research Intelligence · Research prototype · Verify sour
 
 
 def build_complete_workbook():
-    """Create one Excel workbook containing the active data, analysis tables, saved forecast outputs and charts."""
+    """Build a CPI-only Excel workbook with active data, EDA, diagnostics and saved forecast results."""
     from io import BytesIO
     from openpyxl import load_workbook
     from openpyxl.chart import LineChart, Reference
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.utils import get_column_letter
-
-    output = BytesIO()
-    selected = long[(long["State/UT"] == state) & (long["Sector"] == sector)].sort_values("Date").copy()
-    selected_yoy = selected.set_index("Date")["Inflation_YoY"]
-    selected_cpi = selected.set_index("Date")["CPI"]
-    overview = long[long["Sector"] == sector].groupby("Date", as_index=False).agg(
-        Mean_CPI=("CPI", "mean"), Mean_YoY_Inflation=("Inflation_YoY", "mean"),
-        States_Available=("CPI", "count")
-    )
-    eda_stats = selected_cpi.describe().rename("CPI index").to_frame().reset_index().rename(columns={"index":"Statistic"})
-    yoy_stats = selected_yoy.describe().rename("YoY inflation (%)").to_frame().reset_index().rename(columns={"index":"Statistic"})
-    diagnostic_rows = []
+    output=BytesIO()
+    selected=long[(long["State/UT"]==state)&(long["Sector"]==sector)].sort_values("Date").copy()
+    selected_cpi=selected.set_index("Date")["CPI"].asfreq("MS")
+    overview=long[long["Sector"]==sector].groupby("Date",as_index=False).agg(Mean_CPI=("CPI","mean"),States_Available=("CPI","count"))
+    eda_stats=selected_cpi.describe().rename("CPI index").to_frame().reset_index().rename(columns={"index":"Statistic"})
+    eda_stats=pd.concat([eda_stats,pd.DataFrame([{"Statistic":"Variance","CPI index":selected_cpi.var()},{"Statistic":"Skewness","CPI index":selected_cpi.skew()},{"Statistic":"Kurtosis","CPI index":selected_cpi.kurtosis()}])],ignore_index=True)
+    diagnostic_rows=[]
     try:
-        from statsmodels.tsa.stattools import adfuller, kpss
-        yy = selected_yoy.dropna()
-        if len(yy) >= 36:
-            diagnostic_rows.append({"Test":"ADF","Statistic":float(adfuller(yy,autolag="AIC")[0]),"p-value":float(adfuller(yy,autolag="AIC")[1]),"Null hypothesis":"Unit root / non-stationarity"})
-            kp = kpss(yy, regression="c", nlags="auto")
-            diagnostic_rows.append({"Test":"KPSS","Statistic":float(kp[0]),"p-value":float(kp[1]),"Null hypothesis":"Level stationarity"})
-            from statsmodels.stats.diagnostic import acorr_ljungbox
-            lb = acorr_ljungbox(yy,lags=[6,12,18,24],return_df=True)
-            for lag,row in lb.iterrows():
-                diagnostic_rows.append({"Test":f"Ljung-Box lag {lag}","Statistic":float(row["lb_stat"]),"p-value":float(row["lb_pvalue"]),"Null hypothesis":"No autocorrelation up to tested lag"})
-    except Exception as exc:
-        diagnostic_rows.append({"Test":"Diagnostic calculation","Statistic":None,"p-value":None,"Null hypothesis":f"Unavailable: {exc}"})
-    diagnostics = pd.DataFrame(diagnostic_rows)
-    seasonality = selected.dropna(subset=["Inflation_YoY"]).assign(
-        Month=lambda frame: frame["Date"].dt.month
-    ).groupby("Month")["Inflation_YoY"].agg(["count","mean","median","std"]).reset_index()
-    seasonality["Month_Name"] = seasonality["Month"].map(MONTH_NAMES)
-    rolling = pd.DataFrame({
-        "Date": selected_cpi.index,
-        "CPI": selected_cpi.values,
-        "YoY_Inflation": selected_yoy.values,
-        "YoY_Rolling_Mean_12M": selected_yoy.rolling(12).mean().values,
-        "YoY_Rolling_SD_12M": selected_yoy.rolling(12).std().values,
-    })
-    state_latest = long[(long["Sector"] == sector)].sort_values("Date").groupby("State/UT").tail(1)[
-        ["State/UT","Date","CPI","Inflation_YoY"]
-    ].sort_values("State/UT")
-    sector_compare = long[long["State/UT"] == state].sort_values("Date")[
-        ["Date","Sector","CPI","Inflation_YoY"]
-    ]
-
-    tables = {
-        "Active_CPI_Data": data.sort_values(["Sector","Date"]),
-        "Long_YoY_Data": long,
-        "Overview_Summary": overview,
-        "Selected_Series": selected[["Date","State/UT","Sector","CPI","Inflation_YoY"]],
-        "State_Comparison": state_latest,
-        "Sector_Comparison": sector_compare,
-        "EDA_CPI_Statistics": eda_stats,
-        "EDA_YoY_Statistics": yoy_stats,
-        "EDA_Monthly_Seasonality": seasonality,
-        "EDA_Rolling_Statistics": rolling,
-        "EDA_Diagnostics": diagnostics,
-    }
-    saved_sheets = [
-        ("Automatic_Model_Comparison","export_automatic_model_comparison"),
-        ("Automatic_Forecast","export_automatic_forecast"),
-        ("Manual_Forecast","export_manual_forecast"),
-        ("MultiStep_Predictions","export_multi_step_predictions"),
-        ("MultiStep_Metrics","export_multi_step_metrics"),
-    ]
-    current_context = {"State/UT": state, "Sector": sector, "Forecast Target": forecast_target}
+        from statsmodels.tsa.stattools import adfuller,kpss
+        from statsmodels.stats.diagnostic import acorr_ljungbox
+        if selected_cpi.notna().sum()>=36 and selected_cpi.isna().sum()==0:
+            for label,series in [("CPI level",selected_cpi),("First difference",selected_cpi.diff().dropna())]:
+                a=adfuller(series,autolag="AIC"); diagnostic_rows.append({"Series":label,"Test":"ADF","Statistic":float(a[0]),"p-value":float(a[1]),"Null":"Unit root / non-stationarity"})
+                k=kpss(series,regression="c",nlags="auto"); diagnostic_rows.append({"Series":label,"Test":"KPSS","Statistic":float(k[0]),"p-value":float(k[1]),"Null":"Level stationarity"})
+            lb=acorr_ljungbox(selected_cpi,lags=[6,12,18,24],return_df=True)
+            for lag,row in lb.iterrows(): diagnostic_rows.append({"Series":"CPI level","Test":f"Ljung-Box lag {lag}","Statistic":float(row.lb_stat),"p-value":float(row.lb_pvalue),"Null":"No autocorrelation up to tested lag"})
+    except Exception as exc: diagnostic_rows.append({"Series":"CPI","Test":"Diagnostic calculation","Statistic":None,"p-value":None,"Null":f"Unavailable: {exc}"})
+    diagnostics=pd.DataFrame(diagnostic_rows)
+    seasonality=selected.assign(Month=selected.Date.dt.month).groupby("Month")["CPI"].agg(["count","mean","median","std"]).reset_index()
+    seasonality["Month_Name"]=seasonality["Month"].map(MONTH_NAMES)
+    rolling=pd.DataFrame({"Date":selected_cpi.index,"CPI":selected_cpi.values,"CPI_Rolling_Mean_12M":selected_cpi.rolling(12).mean().values,"CPI_Rolling_SD_12M":selected_cpi.rolling(12).std().values})
+    state_latest=long[long["Sector"]==sector].sort_values("Date").groupby("State/UT").tail(1)[["State/UT","Date","CPI"]].sort_values("State/UT")
+    sector_compare=long[long["State/UT"]==state].sort_values("Date")[["Date","Sector","CPI"]]
+    tables={"Active_CPI_Data":data.sort_values(["Sector","Date"]),"Long_CPI_Data":long,"Overview_Summary":overview,"Selected_Series":selected[["Date","State/UT","Sector","CPI"]],"State_Comparison":state_latest,"Sector_Comparison":sector_compare,"EDA_CPI_Statistics":eda_stats,"EDA_Monthly_Pattern":seasonality,"EDA_Rolling_Statistics":rolling,"EDA_Diagnostics":diagnostics}
+    saved_sheets=[("Automatic_Model_Comparison","export_automatic_model_comparison"),("Automatic_Forecast","export_automatic_forecast"),("Manual_Forecast","export_manual_forecast"),("MultiStep_Predictions","export_multi_step_predictions"),("MultiStep_Metrics","export_multi_step_metrics")]
     for sheet,key in saved_sheets:
-        value = st.session_state.get(key)
+        value=st.session_state.get(key)
         if isinstance(value,pd.DataFrame) and not value.empty:
-            # Forecast exports carry explicit context. Do not include a previous target's results.
-            if sheet in ("Automatic_Forecast", "Manual_Forecast"):
-                if "Forecast Target" not in value.columns or not (value["Forecast Target"] == forecast_target).all():
-                    continue
-                if "State/UT" in value.columns and not (value["State/UT"] == state).all(): continue
-                if "Sector" in value.columns and not (value["Sector"] == sector).all(): continue
-            elif sheet in ("Automatic_Model_Comparison", "MultiStep_Predictions", "MultiStep_Metrics"):
-                snapshot_key = {"Automatic_Model_Comparison":"automatic_evaluation_snapshot", "MultiStep_Predictions":"multi_step_validation_snapshot", "MultiStep_Metrics":"multi_step_validation_snapshot"}[sheet]
-                snap = st.session_state.get(snapshot_key, {})
-                if snap.get("state") != state or snap.get("sector") != sector or snap.get("series") != forecast_target:
-                    continue
-            tables[sheet] = value
-
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for sheet, frame in tables.items():
-            frame.to_excel(writer, sheet_name=sheet[:31], index=False)
-
-    output.seek(0)
-    wb = load_workbook(output)
-    charts_ws = wb.create_sheet("Charts")
-    charts_ws["A1"] = "India CPI Research Intelligence — Charts"
-    charts_ws["A1"].font = Font(bold=True, size=15)
-    charts_ws["A2"] = f"Active dataset: {st.session_state.active_dataset_label}"
-    charts_ws["A3"] = f"Selected State/UT: {state} | Sector: {sector}"
-    charts_ws["A4"] = "Charts are generated from the active dataset and saved forecast outputs included in this workbook."
-
-    def add_line_chart(sheet_name, title, y_col, anchor, y_title):
-        if sheet_name not in wb.sheetnames:
-            return
-        ws = wb[sheet_name]
-        if ws.max_row < 3:
-            return
-        chart = LineChart()
-        chart.title = title
-        chart.style = 13
-        chart.y_axis.title = y_title
-        chart.x_axis.title = "Date"
-        data_ref = Reference(ws, min_col=y_col, min_row=1, max_row=ws.max_row)
-        cats_ref = Reference(ws, min_col=1, min_row=2, max_row=ws.max_row)
-        chart.add_data(data_ref, titles_from_data=True)
-        chart.set_categories(cats_ref)
-        chart.height = 8
-        chart.width = 16
-        charts_ws.add_chart(chart, anchor)
-
+            if sheet in ("Automatic_Forecast","Manual_Forecast"):
+                if "State/UT" in value and not (value["State/UT"]==state).all(): continue
+                if "Sector" in value and not (value["Sector"]==sector).all(): continue
+            elif sheet in ("Automatic_Model_Comparison","MultiStep_Predictions","MultiStep_Metrics"):
+                snap=st.session_state.get("automatic_evaluation_snapshot" if sheet=="Automatic_Model_Comparison" else "multi_step_validation_snapshot",{})
+                if snap.get("state")!=state or snap.get("sector")!=sector: continue
+            tables[sheet]=value
+    with pd.ExcelWriter(output,engine="openpyxl") as writer:
+        for name,frame in tables.items(): frame.to_excel(writer,sheet_name=name[:31],index=False)
+    output.seek(0); wb=load_workbook(output); charts_ws=wb.create_sheet("Charts")
+    charts_ws["A1"]="India CPI Research Intelligence — CPI-only charts"; charts_ws["A1"].font=Font(bold=True,size=15)
+    charts_ws["A2"]=f"Active dataset: {st.session_state.active_dataset_label}"; charts_ws["A3"]=f"Selected State/UT: {state} | Sector: {sector}"
+    def add_line_chart(sheet_name,title,y_col,anchor,y_title):
+        if sheet_name not in wb.sheetnames:return
+        ws=wb[sheet_name]
+        if ws.max_row<3:return
+        chart=LineChart(); chart.title=title; chart.style=13; chart.y_axis.title=y_title; chart.x_axis.title="Date"
+        chart.add_data(Reference(ws,min_col=y_col,min_row=1,max_row=ws.max_row),titles_from_data=True)
+        chart.set_categories(Reference(ws,min_col=1,min_row=2,max_row=ws.max_row)); chart.height=8; chart.width=16; charts_ws.add_chart(chart,anchor)
     add_line_chart("Overview_Summary","Unweighted mean State/UT CPI index",2,"A6","CPI index")
-    add_line_chart("Overview_Summary","Unweighted mean State/UT YoY inflation",3,"J6","Inflation (%)")
     add_line_chart("Selected_Series","Selected CPI index",4,"A22","CPI index")
-    add_line_chart("Selected_Series","Selected YoY inflation",5,"J22","Inflation (%)")
-    add_line_chart("EDA_Rolling_Statistics","Rolling mean YoY inflation",4,"A38","Inflation (%)")
-    add_line_chart("EDA_Rolling_Statistics","Rolling volatility (12-month SD)",5,"J38","Standard deviation")
-    if "Automatic_Forecast" in wb.sheetnames:
-        add_line_chart("Automatic_Forecast",f"Automatic {forecast_target} forecast",2,"A54",series_axis)
-    if "Manual_Forecast" in wb.sheetnames:
-        add_line_chart("Manual_Forecast",f"Manual {forecast_target} forecast",2,"J54",series_axis)
-    if "MultiStep_Metrics" in wb.sheetnames:
-        ws = wb["MultiStep_Metrics"]
-        # A compact horizon-metric table is included in the sheet; a chart can be built when its columns are present.
-        if ws.max_row > 2 and "Horizon" in [c.value for c in ws[1]]:
-            headers = [c.value for c in ws[1]]
-            if "RMSE" in headers:
-                xcol = headers.index("Horizon")+1
-                ycol = headers.index("RMSE")+1
-                chart = LineChart()
-                chart.title = "Multi-step RMSE by horizon"
-                chart.y_axis.title = f"RMSE ({series_unit})"
-                chart.x_axis.title = "Months ahead"
-                chart.add_data(Reference(ws,min_col=ycol,min_row=1,max_row=ws.max_row),titles_from_data=True)
-                chart.set_categories(Reference(ws,min_col=xcol,min_row=2,max_row=ws.max_row))
-                chart.height=8; chart.width=16
-                charts_ws.add_chart(chart,"A38")
-
+    add_line_chart("EDA_Rolling_Statistics","12-month rolling CPI mean",3,"A38","CPI index")
+    add_line_chart("EDA_Rolling_Statistics","12-month rolling CPI SD",4,"J38","CPI index SD")
+    if "Automatic_Forecast" in wb.sheetnames:add_line_chart("Automatic_Forecast","Automatic CPI forecast",2,"A54","CPI index")
+    if "Manual_Forecast" in wb.sheetnames:add_line_chart("Manual_Forecast","Manual CPI forecast",2,"J54","CPI index")
     for ws in wb.worksheets:
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions if ws.max_row > 1 else "A1"
-        for cell in ws[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor="245B78")
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-        for col_cells in ws.columns:
-            col_letter = get_column_letter(col_cells[0].column)
-            max_len = min(max((len(str(c.value)) if c.value is not None else 0) for c in col_cells[:250]), 42)
-            ws.column_dimensions[col_letter].width = max(12, max_len + 2)
-    output2 = BytesIO()
-    wb.save(output2)
-    return output2.getvalue()
+        ws.freeze_panes="A2"; ws.auto_filter.ref=ws.dimensions if ws.max_row>1 else "A1"
+        for cell in ws[1]:cell.font=Font(bold=True,color="FFFFFF");cell.fill=PatternFill("solid",fgColor="245B78");cell.alignment=Alignment(wrap_text=True,vertical="center")
+        for cells in ws.columns:
+            letter=get_column_letter(cells[0].column); width=min(max((len(str(c.value)) if c.value is not None else 0) for c in cells[:250]),42); ws.column_dimensions[letter].width=max(12,width+2)
+    result=BytesIO(); wb.save(result); return result.getvalue()
 
 st.divider()
 st.subheader("Download complete analysis workbook")
-st.caption("One Excel file containing the active CPI dataset, long-format YoY data, selected-series tables, EDA summaries and diagnostics, saved forecasting/evaluation outputs from this session, and Excel charts. Forecast sheets appear after you run the corresponding forecasting or validation procedure.")
+st.caption("One Excel file containing the active CPI dataset, long-format CPI data, selected-series tables, EDA summaries and diagnostics, saved forecasting/evaluation outputs from this session, and Excel charts. Forecast sheets appear after you run the corresponding forecasting or validation procedure.")
 try:
     complete_workbook = build_complete_workbook()
     st.download_button(
