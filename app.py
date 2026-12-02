@@ -26,6 +26,75 @@ MODEL_NAMES = ["Naive", "Seasonal Naive", "Moving Average (3-month)", "Drift",
                "Holt Linear", "Theta", "ETS (Holt-Winters)", "SARIMA",
                "Random Forest", "Extra Trees", "Gradient Boosting", "XGBoost"]
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB; also enforced by Streamlit config.
+ALLOWED_UPLOAD_SUFFIXES = {".csv", ".xlsx", ".xls"}
+
+def safe_csv_bytes(frame):
+    """Serialize tabular output without emitting spreadsheet formulas from text cells."""
+    safe = frame.copy()
+    for column in safe.columns:
+        if pd.api.types.is_object_dtype(safe[column]) or pd.api.types.is_string_dtype(safe[column]):
+            def neutralize(value):
+                if isinstance(value, str) and value.lstrip(" \\t\\r\\n").startswith(("=", "+", "-", "@")):
+                    return "'" + value
+                return value
+            safe[column] = safe[column].map(neutralize)
+    return safe.to_csv(index=False).encode("utf-8-sig")
+
+def safe_excel_frame(frame):
+    """Return a copy with formula-like text neutralized before writing XLSX cells."""
+    safe = frame.copy()
+    for column in safe.columns:
+        if pd.api.types.is_object_dtype(safe[column]) or pd.api.types.is_string_dtype(safe[column]):
+            safe[column] = safe[column].map(
+                lambda value: "'" + value if isinstance(value, str)
+                and value.lstrip(" \\t\\r\\n").startswith(("=", "+", "-", "@")) else value
+            )
+    return safe
+
+def read_uploaded_table(uploaded):
+    """Read a bounded, extension-checked CSV/XLS/XLSX upload without using its name as a path."""
+    suffix = Path(str(uploaded.name)).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+        raise ValueError("Unsupported file type. Upload a CSV, XLSX or XLS file.")
+    size = int(getattr(uploaded, "size", 0) or 0)
+    if size <= 0:
+        raise ValueError("The uploaded file is empty.")
+    if size > MAX_UPLOAD_BYTES:
+        raise ValueError("The uploaded file exceeds the 10 MiB upload limit.")
+    uploaded.seek(0)
+    if suffix == ".csv":
+        try:
+            frame = pd.read_csv(uploaded, encoding="utf-8-sig", on_bad_lines="error", low_memory=False)
+        except Exception:
+            raise ValueError("The CSV file could not be parsed. Verify its encoding, delimiter and row structure.") from None
+    else:
+        if suffix == ".xlsx":
+            import zipfile
+            uploaded.seek(0)
+            try:
+                with zipfile.ZipFile(uploaded) as archive:
+                    members = archive.infolist()
+                    expanded_size = sum(item.file_size for item in members)
+                    if len(members) > 2000 or expanded_size > 100 * 1024 * 1024:
+                        raise ValueError("The Excel file exceeds supported archive limits.")
+                    if any(item.filename.lower().startswith("xl/vba") for item in members):
+                        raise ValueError("Macro-enabled Excel content is not accepted.")
+            except zipfile.BadZipFile:
+                raise ValueError("The uploaded XLSX file is malformed.")
+            uploaded.seek(0)
+        try:
+            frame = pd.read_excel(uploaded, engine="openpyxl" if suffix == ".xlsx" else "xlrd")
+        except Exception:
+            raise ValueError("The Excel file could not be parsed. Verify that it is a valid, supported workbook.") from None
+    uploaded.seek(0)
+    uploaded.seek(0)
+    if frame.empty:
+        raise ValueError("The uploaded file contains no data rows.")
+    if len(frame.columns) > 500 or len(frame) > 100000:
+        raise ValueError("The uploaded file exceeds the supported table dimensions.")
+    return frame
+
 st.markdown("""
 <style>
 .block-container{padding-top:1.1rem;max-width:1500px}
@@ -121,11 +190,19 @@ def canonical_panel(wide):
 
 @st.cache_data
 def load_base():
-    raw = pd.read_csv(DATA_PATH)
-    wide, _ = to_wide(raw)
-    return canonical_panel(wide)[0]
+    try:
+        raw = pd.read_csv(DATA_PATH, encoding="utf-8-sig", on_bad_lines="error", low_memory=False)
+        wide, _ = to_wide(raw)
+        return canonical_panel(wide)[0]
+    except Exception:
+        # Keep parser details, local paths and tracebacks out of the public dashboard.
+        raise RuntimeError("The bundled CPI dataset could not be loaded. Verify that the project data file is present and valid.") from None
 
-base = load_base()
+try:
+    base = load_base()
+except Exception:
+    st.error("The bundled CPI dataset could not be loaded. Verify that the project data file is present and valid.")
+    st.stop()
 st.markdown('<div class="hero"><h1>India CPI Research Intelligence</h1><p>State-wise CPI index analysis · Statistical and machine-learning forecasting · Forecast evaluation</p></div>', unsafe_allow_html=True)
 st.caption("Monthly CPI index analysis | 28 State/UTs | Rural, Urban and Rural+Urban sectors | Dataset dates shown below")
 
@@ -154,7 +231,7 @@ with st.sidebar:
         try:
             if base_year_confirm != "2012=100" or not confirm_compatible:
                 raise ValueError("Base-year compatibility is not confirmed. Rebase/link the series officially before merging index levels.")
-            extra_raw = pd.read_csv(uploaded) if uploaded.name.lower().endswith(".csv") else pd.read_excel(uploaded)
+            extra_raw = read_uploaded_table(uploaded)
             extra_wide, extra_states = to_wide(extra_raw)
             if extra_wide.duplicated(["Date","Sector"]).any():
                 raise ValueError("Uploaded file contains duplicate Sector–Month rows. Resolve duplicates before merging.")
@@ -199,10 +276,12 @@ with st.sidebar:
             st.session_state.active_data = None
             st.session_state.active_dataset_label = "Combined dataset (uploaded data merged)"
             st.session_state.merge_log = pd.DataFrame(log_rows)
-            st.session_state.upload_name = uploaded.name
+            st.session_state.upload_name = Path(str(uploaded.name)).name[:120]
             st.success(f"Combined {len(extra):,} uploaded sector-month rows. {len(log_rows):,} conflicting cells logged.")
-        except Exception as e:
-            st.error(f"Upload not combined: {e}")
+        except ValueError:
+            st.error("Upload not combined. Check the required columns, dates, CPI values, sector labels, state columns and base-year compatibility.")
+        except Exception:
+            st.error("Upload not combined. Check that the file is a valid, supported CPI table and try again.")
 
 data = (st.session_state.active_data.copy() if st.session_state.active_data is not None else st.session_state.combined_data.copy())
 states = [c for c in data.columns if c not in ["Date","Sector"]]
@@ -306,7 +385,7 @@ with tabs[2]:
             st.plotly_chart(f,use_container_width=True)
             st.caption("STL is exploratory. Any interpolation is temporary for this diagnostic and does not modify the active dataset.")
         else: st.info("STL requires at least 36 monthly observations and no unresolved gaps after limited diagnostic-only interpolation.")
-    except Exception as e: st.info(f"STL decomposition unavailable: {e}")
+    except Exception as e: st.info("STL decomposition is unavailable for the selected series.")
     st.markdown("#### Stationarity and serial-dependence diagnostics")
     if s.notna().sum()>=36 and s.isna().sum()==0:
         from statsmodels.tsa.stattools import adfuller, kpss
@@ -319,11 +398,11 @@ with tabs[2]:
             try:
                 adf=adfuller(series,autolag="AIC")
                 rows.append({"Series":label,"Test":"ADF","Statistic":adf[0],"p-value":adf[1],"Null":"Unit root / non-stationarity"})
-            except Exception as e: rows.append({"Series":label,"Test":"ADF","Statistic":np.nan,"p-value":np.nan,"Null":str(e)})
+            except Exception as e: rows.append({"Series":label,"Test":"ADF","Statistic":np.nan,"p-value":np.nan,"Null":"Diagnostic unavailable; calculation failed."})
             try:
                 kp=kpss(series,regression="c",nlags="auto")
                 rows.append({"Series":label,"Test":"KPSS","Statistic":kp[0],"p-value":kp[1],"Null":"Level stationarity"})
-            except Exception as e: rows.append({"Series":label,"Test":"KPSS","Statistic":np.nan,"p-value":np.nan,"Null":str(e)})
+            except Exception as e: rows.append({"Series":label,"Test":"KPSS","Statistic":np.nan,"p-value":np.nan,"Null":"Diagnostic unavailable; calculation failed."})
         st.dataframe(pd.DataFrame(rows).round(4),use_container_width=True,hide_index=True)
         st.caption("ADF and KPSS have opposite null hypotheses. CPI index levels may be non-stationary; differencing is shown as a diagnostic, not imposed automatically on every model.")
         c1,c2=st.columns(2)
@@ -331,7 +410,7 @@ with tabs[2]:
             lagmax=min(24,max(5,len(s)//4))
             fig,ax=plt.subplots(figsize=(9,3)); plot_acf(s,lags=lagmax,ax=ax); ax.set_title("ACF — CPI level"); c1.pyplot(fig); plt.close(fig)
             fig,ax=plt.subplots(figsize=(9,3)); plot_pacf(s,lags=min(lagmax,len(s)//2-1),method="ywm",ax=ax); ax.set_title("PACF — CPI level"); c2.pyplot(fig); plt.close(fig)
-        except Exception as e: st.info(f"ACF/PACF unavailable: {e}")
+        except Exception as e: st.info("ACF/PACF diagnostics are unavailable for the selected series.")
         st.markdown("#### Rolling trend and volatility")
         roll_mean=s.rolling(12).mean(); roll_sd=s.rolling(12).std()
         fig=go.Figure(); fig.add_trace(go.Scatter(x=s.index,y=s.values,name="CPI index")); fig.add_trace(go.Scatter(x=roll_mean.index,y=roll_mean,name="12-month rolling mean")); fig.add_trace(go.Scatter(x=roll_sd.index,y=roll_sd,name="12-month rolling SD",yaxis="y2"))
@@ -341,7 +420,7 @@ with tabs[2]:
             lb=acorr_ljungbox(s,lags=[6,12,18,24],return_df=True)
             st.markdown("**Ljung–Box test on CPI levels** (H₀: no autocorrelation up to the tested lag)")
             st.dataframe(lb.round(4),use_container_width=True)
-        except Exception as e: st.info(f"Ljung–Box unavailable: {e}")
+        except Exception as e: st.info("Ljung–Box diagnostics are unavailable for the selected series.")
     else:
         st.info("At least 36 complete monthly CPI observations are recommended for these diagnostics. Resolve missing months before interpreting stationarity tests.")
 
@@ -518,8 +597,8 @@ def multi_horizon_backtest(y, models, horizon=12, origins=4, min_train=60):
                 path=multi_step_forecast(train,model,horizon)
                 for h,pred in enumerate(path,1):
                     rows.append({"Model":model,"Origin":origin_date,"Target date":actual.index[h-1],"Horizon":h,"Actual":float(actual.iloc[h-1]),"Forecast":float(pred),"Error":float(pred)-float(actual.iloc[h-1])})
-            except Exception as e:
-                failures.append({"Model":model,"Origin":origin_date,"Reason":str(e)})
+            except Exception:
+                failures.append({"Model":model,"Origin":origin_date,"Reason":"Model run failed; internal details are not exposed."})
     return pd.DataFrame(rows),pd.DataFrame(failures)
 
 with tabs[4]:
@@ -569,12 +648,12 @@ with tabs[4]:
         st.plotly_chart(fig,use_container_width=True)
         st.markdown("**Overall across all evaluated horizons**")
         st.dataframe(overall_saved.round(3),use_container_width=True,hide_index=True)
-        st.download_button("Download multi-step predictions",mh_results_saved.to_csv(index=False).encode(),"Repeated_Origin_Multi_Horizon_Predictions.csv","text/csv",key="persist_mh_predictions")
-        st.download_button("Download horizon metrics",agg_saved.to_csv(index=False).encode(),"Repeated_Origin_Horizon_Metrics.csv","text/csv",key="persist_mh_metrics")
+        st.download_button("Download multi-step predictions",safe_csv_bytes(mh_results_saved),"Repeated_Origin_Multi_Horizon_Predictions.csv","text/csv",key="persist_mh_predictions")
+        st.download_button("Download horizon metrics",safe_csv_bytes(agg_saved),"Repeated_Origin_Horizon_Metrics.csv","text/csv",key="persist_mh_metrics")
         if isinstance(mh_fail_saved,pd.DataFrame) and not mh_fail_saved.empty:
             st.warning("Some model-origin runs failed; inspect the failure log before interpreting comparisons.")
             st.dataframe(mh_fail_saved,use_container_width=True,hide_index=True)
-            st.download_button("Download multi-step failure log",mh_fail_saved.to_csv(index=False).encode(),"Repeated_Origin_Failures.csv","text/csv",key="persist_mh_failures")
+            st.download_button("Download multi-step failure log",safe_csv_bytes(mh_fail_saved),"Repeated_Origin_Failures.csv","text/csv",key="persist_mh_failures")
         st.info("Origins are overlapping expanding-window forecasts. Prediction rows are not independent; report the number of origins separately and avoid treating every horizon row as an independent sample.")
     st.divider()
     st.subheader("Automatic Evaluate and Forecast")
@@ -720,7 +799,7 @@ with tabs[4]:
             fig.update_layout(height=420,title=f"{winner_saved} forecast · {forecast_target} · {state} · {sector}",xaxis_title="",yaxis_title=series_axis)
             st.plotly_chart(fig,use_container_width=True)
             st.dataframe(forecast_saved,use_container_width=True,hide_index=True)
-            st.download_button("Download forecast CSV",forecast_saved.to_csv(index=False).encode(),f"forecast_{forecast_target.split()[0]}_{state}_{sector}.csv","text/csv",key="persistent_auto_forecast_download")
+            st.download_button("Download forecast CSV",safe_csv_bytes(forecast_saved),f"forecast_{forecast_target.split()[0]}_{state}_{sector}.csv","text/csv",key="persistent_auto_forecast_download")
             st.info(f"The empirical envelope is based on absolute errors pooled across the selected multi-step validation horizons, in {series_unit}. It is descriptive, not a formally calibrated prediction interval; test coverage on a separate untouched holdout before making interval-coverage claims.")
         else:
             st.warning(f"Automatic model comparison is saved, but a future forecast could not be generated with the current minimum training requirement ({saved_auto.get('min_train')} months).")
@@ -755,7 +834,7 @@ with tabs[4]:
             st.session_state["manual_evaluation_snapshot"]={"model":manual_model,"state":state,"sector":sector,"series":forecast_target,"horizon":horizon,"origins":len(manual_bt),"mae":manual_mae,"rmse":manual_rmse,"bias":manual_bias,"mase":manual_mase,"backtest":manual_bt.copy(),"forecast":manual_fc.copy() if manual_fc is not None else None,"error":manual_error,"min_train":min_train}
             st.session_state["manual_cpi_result"]={"model":manual_model,"state":state,"sector":sector,"horizon":horizon,"origins":len(manual_bt),"mae":manual_mae,"rmse":manual_rmse,"bias":manual_bias,"mase":manual_mase,"backtest":manual_bt.copy()}
         except Exception as e:
-            st.error(f"Manual evaluation/forecast failed for {manual_model}: {e}")
+            st.error(f"Manual evaluation/forecast failed for {manual_model}. Check the selected series and try again.")
 
     saved_manual=st.session_state.get("manual_evaluation_snapshot")
     if saved_manual and saved_manual.get("state")==state and saved_manual.get("sector")==sector and saved_manual.get("series", "CPI Index")==forecast_target:
@@ -785,7 +864,7 @@ with tabs[4]:
                 if len(residuals)>10:
                     fig,ax=plt.subplots(figsize=(9,2.8)); plot_acf(residuals,lags=min(12,len(residuals)//2-1),ax=ax); st.pyplot(fig); plt.close(fig)
             except Exception as diag_exc:
-                st.info(f"Residual autocorrelation diagnostics unavailable: {diag_exc}")
+                st.info("Residual autocorrelation diagnostics are unavailable for this series.")
         else:
             st.info("At least five successful rolling-origin errors are needed for residual diagnostics.")
         if isinstance(manual_fc_saved,pd.DataFrame) and not manual_fc_saved.empty:
@@ -793,7 +872,7 @@ with tabs[4]:
             fcfig.update_layout(height=390,title=f"Manual {saved_manual['model']} forecast · {forecast_target} · {state} · {sector}",yaxis_title=series_axis)
             st.plotly_chart(fcfig,use_container_width=True)
             st.dataframe(manual_fc_saved,use_container_width=True,hide_index=True)
-            st.download_button("Download manual forecast CSV",manual_fc_saved.to_csv(index=False).encode(),f"manual_forecast_{forecast_target.split()[0]}_{state}_{sector}_{saved_manual['model'].replace(' ','_')}.csv","text/csv",key="download_manual_forecast")
+            st.download_button("Download manual forecast CSV",safe_csv_bytes(manual_fc_saved),f"manual_forecast_{forecast_target.split()[0]}_{state}_{sector}_{saved_manual['model'].replace(' ','_')}.csv","text/csv",key="download_manual_forecast")
             st.info(f"Manual mode forecasts {forecast_target} with the selected model regardless of its ranking. Empirical bands are descriptive historical-error bands in {series_unit}, not calibrated prediction intervals.")
         elif saved_manual.get("error"):
             st.error(saved_manual["error"])
@@ -846,15 +925,15 @@ with tabs[1]:
     if not st.session_state.merge_log.empty:
         st.markdown("#### Conflicting uploaded values")
         st.dataframe(st.session_state.merge_log,use_container_width=True,hide_index=True)
-        st.download_button("Download merge conflict log",st.session_state.merge_log.to_csv(index=False).encode(),"CPI_Merge_Conflict_Log.csv","text/csv")
+        st.download_button("Download merge conflict log",safe_csv_bytes(st.session_state.merge_log),"CPI_Merge_Conflict_Log.csv","text/csv")
     else:
         st.caption("No conflicting uploaded cells have been logged in this session.")
     export=data.copy()
     export["Year"]=export.Date.dt.year
     export["Name"]=export.Date.dt.month.map(MONTH_NAMES)
     export=export[["Sector","Year","Name"]+states]
-    st.download_button("Download combined wide dataset (CSV)",export.to_csv(index=False).encode(),"India_CPI_Combined_Dataset.csv","text/csv")
-    st.download_button("Download long-format CPI dataset (CSV)",long.to_csv(index=False).encode(),"India_CPI_Long_Format.csv","text/csv")
+    st.download_button("Download combined wide dataset (CSV)",safe_csv_bytes(export),"India_CPI_Combined_Dataset.csv","text/csv")
+    st.download_button("Download long-format CPI dataset (CSV)",safe_csv_bytes(long),"India_CPI_Long_Format.csv","text/csv")
     st.markdown("#### Optional short-gap imputation for analysis")
     st.caption("The source/combined dataset above remains unchanged. This creates a separate analytical copy and records which cells were imputed. Only short internal gaps are interpolated; leading/trailing gaps are never extrapolated.")
     impute_method=st.selectbox("Imputation method",["No imputation (recommended source view)","Time interpolation for internal gaps up to 2 months","Time interpolation for internal gaps up to 3 months"])
@@ -878,8 +957,8 @@ with tabs[1]:
             filled_export=filled.copy()
             filled_export["Year"]=filled_export.Date.dt.year
             filled_export["Name"]=filled_export.Date.dt.month.map(MONTH_NAMES)
-            st.download_button("Download prepared cleaned dataset",filled_export[["Sector","Year","Name"]+states].to_csv(index=False).encode(),"India_CPI_Analytical_Imputed.csv","text/csv")
-            st.download_button("Download imputation audit log",audit_df.to_csv(index=False).encode(),"India_CPI_Imputation_Audit.csv","text/csv")
+            st.download_button("Download prepared cleaned dataset",safe_csv_bytes(filled_export[["Sector","Year","Name"]+states]),"India_CPI_Analytical_Imputed.csv","text/csv")
+            st.download_button("Download imputation audit log",safe_csv_bytes(audit_df),"India_CPI_Imputation_Audit.csv","text/csv")
             if st.button("Apply cleaned dataset and set as active",type="primary",key="apply_cleaned_dataset"):
                 st.session_state.active_data=filled.copy()
                 st.session_state.active_dataset_label=f"Cleaned dataset · time interpolation up to {max_gap} months · {len(audit_df)} cells changed"
@@ -971,7 +1050,7 @@ def build_complete_workbook():
                 k=kpss(series,regression="c",nlags="auto"); diagnostic_rows.append({"Series":label,"Test":"KPSS","Statistic":float(k[0]),"p-value":float(k[1]),"Null":"Level stationarity"})
             lb=acorr_ljungbox(selected_cpi,lags=[6,12,18,24],return_df=True)
             for lag,row in lb.iterrows(): diagnostic_rows.append({"Series":"CPI level","Test":f"Ljung-Box lag {lag}","Statistic":float(row.lb_stat),"p-value":float(row.lb_pvalue),"Null":"No autocorrelation up to tested lag"})
-    except Exception as exc: diagnostic_rows.append({"Series":"CPI","Test":"Diagnostic calculation","Statistic":None,"p-value":None,"Null":f"Unavailable: {exc}"})
+    except Exception: diagnostic_rows.append({"Series":"CPI","Test":"Diagnostic calculation","Statistic":None,"p-value":None,"Null":"Unavailable; diagnostic calculation failed."})
     diagnostics=pd.DataFrame(diagnostic_rows)
     seasonality=selected.assign(Month=selected.Date.dt.month).groupby("Month")["CPI"].agg(["count","mean","median","std"]).reset_index()
     seasonality["Month_Name"]=seasonality["Month"].map(MONTH_NAMES)
@@ -991,7 +1070,7 @@ def build_complete_workbook():
                 if snap.get("state")!=state or snap.get("sector")!=sector: continue
             tables[sheet]=value
     with pd.ExcelWriter(output,engine="openpyxl") as writer:
-        for name,frame in tables.items(): frame.to_excel(writer,sheet_name=name[:31],index=False)
+        for name,frame in tables.items(): safe_excel_frame(frame).to_excel(writer,sheet_name=name[:31],index=False)
     output.seek(0); wb=load_workbook(output); charts_ws=wb.create_sheet("Charts")
     charts_ws["A1"]="India CPI Research Intelligence — CPI-only charts"; charts_ws["A1"].font=Font(bold=True,size=15)
     charts_ws["A2"]=f"Active dataset: {st.session_state.active_dataset_label}"; charts_ws["A3"]=f"Selected State/UT: {state} | Sector: {sector}"
@@ -1029,4 +1108,4 @@ try:
         use_container_width=True
     )
 except Exception as export_error:
-    st.error(f"Could not prepare the complete analysis workbook: {export_error}")
+    st.error("Could not prepare the complete analysis workbook. Please retry or verify that the selected data can be exported.")
