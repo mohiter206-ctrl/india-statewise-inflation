@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+.venv/
+venv/
+env/
+
+# Streamlit and local configuration
+.streamlit/secrets.toml
+.streamlit/credentials.toml
+
+# Local environments, logs and generated outputs
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
