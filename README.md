@@ -73,3 +73,13 @@ The Forecasting Lab keeps automatic and manual modes. The research tab now inclu
 ## Updating a GitHub-hosted website
 Yes. You can update the repository whenever you improve the app: commit and push the changed files to GitHub. If the website is deployed from that repository (for example, Streamlit Community Cloud), the deployment can rebuild from the updated commit. Keep secrets out of GitHub, preserve dataset provenance, and use Git commits/tags so earlier research versions can be recovered.
 
+
+
+## Security and upload safeguards
+- Uploaded CSV/XLS/XLSX files are limited to 10 MiB and bounded by table dimensions. XLSX archives are checked for excessive expansion and macro content before parsing.
+- CSV and Excel exports neutralize formula-like text cells to reduce spreadsheet formula injection risk.
+- Public error messages avoid exposing parser exceptions, internal paths and implementation details.
+- Streamlit XSRF protection and CORS are enabled; usage telemetry is disabled in this project configuration.
+- `.streamlit/secrets.toml`, environment files, virtual environments, caches and logs are excluded by `.gitignore`. Never commit credentials or private deployment configuration.
+- Review the repository's complete Git history before making it public: deleting a secret in a later commit does not remove it from earlier commits. Rotate any credential that was ever committed.
+- These controls reduce common risks but do not guarantee security. Keep dependencies updated and test uploads/deployment in the target environment.
